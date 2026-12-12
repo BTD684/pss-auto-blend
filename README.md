@@ -2,6 +2,29 @@
 
 Windows desktop automation tool for Pixel Starships game with multi-account management, crew blending, and resource collection.
 
+## ⚠️ Disclaimer
+
+**Educational and Research Purposes Only**
+
+This project is provided for educational purposes to demonstrate:
+- Windows desktop automation techniques (Win32 API, SendInput/PostMessage)
+- Computer vision with OpenCV and OCR
+- Multi-threaded GUI development with PySide6/Qt
+- State machine design patterns
+
+**Important Notes:**
+- Using automation tools may violate the game's Terms of Service
+- Use at your own risk - account bans or penalties may occur
+- The authors are not responsible for any consequences of using this software
+- Always respect game developers and community guidelines
+- Consider supporting the game through legitimate means
+
+**Recommended Use:**
+- Personal learning and experimentation
+- Understanding automation workflows
+- Testing on personal accounts only
+- Not for commercial purposes or large-scale operations
+
 ## Features
 
 ### 🎮 Multi-Account Management
@@ -108,7 +131,7 @@ All settings stored in `config.json`:
 
 ## License
 
-Private project - All rights reserved.
+MIT License - see [LICENSE](LICENSE) file for details.
 
 ## Safety Notes
 
