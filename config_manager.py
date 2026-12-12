@@ -153,10 +153,33 @@ class ConfigManager:
         return cfg
 
     def save(self) -> None:
-        self._save_obj(self.config)
+        """Save config with exception handling and validation."""
+        try:
+            self._save_obj(self.config)
+        except Exception as e:
+            print(f"❌ CRASH on save: {type(e).__name__}: {e}")
+            import traceback
+            traceback.print_exc()
+            raise
 
     def _save_obj(self, cfg: AppConfig) -> None:
-        self.path.write_text(
-            json.dumps(asdict(cfg), indent=2, ensure_ascii=False),
-            encoding="utf-8",
-        )
+        """Serialize and write config to disk."""
+        try:
+            # Convert to dict with proper nested serialization
+            data = asdict(cfg)
+
+            # Serialize to JSON with validation
+            json_str = json.dumps(data, indent=2, ensure_ascii=False)
+
+            # Write atomically (write to temp file, then rename)
+            temp_path = self.path.with_suffix('.tmp')
+            temp_path.write_text(json_str, encoding="utf-8")
+            temp_path.replace(self.path)
+
+        except TypeError as e:
+            print(f"❌ JSON serialization failed: {e}")
+            print(f"Config dump: {cfg}")
+            raise
+        except Exception as e:
+            print(f"❌ Save failed: {type(e).__name__}: {e}")
+            raise

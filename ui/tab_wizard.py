@@ -47,12 +47,22 @@ class CalibrationOverlay(QWidget):
         self.current_pos: QPoint | None = None
         self.is_capturing = False
 
+    def keyPressEvent(self, event):
+        """Allow Esc to cancel capture."""
+        if event.key() == Qt.Key_Escape:
+            self.close()
+        else:
+            super().keyPressEvent(event)
+
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
             self.start_pos = event.pos()
             self.current_pos = event.pos()
             self.is_capturing = True
             self.update()
+        elif event.button() == Qt.RightButton:
+            # Right-click to cancel
+            self.close()
 
     def mouseMoveEvent(self, event):
         if self.is_capturing:
@@ -72,12 +82,20 @@ class CalibrationOverlay(QWidget):
                 if w > 5 and h > 5:
                     self.roi_captured.emit(x, y, w, h)
                     self.close()
+                else:
+                    # Too small, show feedback and don't close
+                    self.start_pos = None
+                    self.current_pos = None
+                    self.update()
 
     def paintEvent(self, event):
-        if self.is_capturing and self.start_pos and self.current_pos:
-            painter = QPainter(self)
-            painter.setRenderHint(QPainter.Antialiasing)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
 
+        # Always paint subtle dark backdrop to prevent click-through on Windows
+        painter.fillRect(self.rect(), QColor(0, 0, 0, 20))
+
+        if self.is_capturing and self.start_pos and self.current_pos:
             x1, y1 = self.start_pos.x(), self.start_pos.y()
             x2, y2 = self.current_pos.x(), self.current_pos.y()
 
@@ -179,6 +197,7 @@ class SingleItemCaptureOverlay(QDialog):
     """Non-intrusive always-on-top overlay for single-item F9/ROI capture."""
 
     item_captured = Signal()
+    f9_triggered = Signal()  # Signal to marshal F9 from keyboard thread to Qt main thread
 
     def __init__(self, config_manager: ConfigManager, key: str, item_type: str, parent: QWidget | None = None):
         super().__init__(parent)
@@ -187,6 +206,7 @@ class SingleItemCaptureOverlay(QDialog):
         self.item_type = item_type
         self._captured = False  # Track if item was successfully captured
         self._f9_hook = None  # Store F9 hook reference
+        self._is_closing = False  # Guard against emissions after close
 
         self.setWindowTitle(f"Capturing: {key}")
         self.setWindowFlags(Qt.Window | Qt.WindowStaysOnTopHint | Qt.FramelessWindowHint)
@@ -258,7 +278,10 @@ class SingleItemCaptureOverlay(QDialog):
 
         # Register F9 for point capture
         if item_type == "point":
-            self._f9_hook = keyboard.on_press_key("f9", self._on_f9_pressed)
+            # Connect signal to main-thread handler
+            self.f9_triggered.connect(self._handle_f9_on_main_thread)
+            # Register keyboard hook (runs on background thread)
+            self._f9_hook = keyboard.on_press_key("f9", self._on_f9_pressed_hook)
 
         # Position in top-right corner
         self.resize(300, 150)
@@ -267,16 +290,28 @@ class SingleItemCaptureOverlay(QDialog):
         self.move(screen.width() - self.width() - 20, 20)
 
     def closeEvent(self, event):
-        # Only unhook our specific F9 handler
+        """Unhook F9 handler before closing."""
+        self._is_closing = True
         if self._f9_hook is not None:
             try:
-                keyboard.unhook_key("f9")
+                keyboard.unhook(self._f9_hook)
+                self._f9_hook = None
             except:
                 pass
         event.accept()
 
-    def _on_f9_pressed(self, _):
-        """Capture point coordinates and RGB on F9 press."""
+    def _on_f9_pressed_hook(self, _):
+        """Called from keyboard hook thread - marshal to Qt main thread."""
+        if not self._is_closing and not self._captured:
+            # Only emit signal, no Qt calls on this thread
+            self.f9_triggered.emit()
+
+    @Slot()
+    def _handle_f9_on_main_thread(self):
+        """Handle F9 capture on Qt main thread (safe for Qt calls)."""
+        if self._is_closing or self._captured:
+            return
+
         try:
             hwnd = find_window(self.config_manager.config.settings.window_title)
             if not hwnd:
@@ -293,16 +328,33 @@ class SingleItemCaptureOverlay(QDialog):
                 """)
                 return
 
-            from PySide6.QtGui import QCursor
-            cursor_pos = QCursor.pos()
+            # Use win32gui.GetCursorPos() for physical pixel coordinates (DPI-aware)
+            import win32gui
+            screen_x, screen_y = win32gui.GetCursorPos()
 
             from core.win_input import screen_to_client, get_client_rect_screen
-            x, y = screen_to_client(hwnd, cursor_pos.x(), cursor_pos.y())
-            rgb = list(get_pixel_rgb_rel(x, y, hwnd=hwnd, title=self.config_manager.config.settings.window_title))
+            x_raw, y_raw = screen_to_client(hwnd, screen_x, screen_y)
+            rgb_tuple = get_pixel_rgb_rel(x_raw, y_raw, hwnd=hwnd, title=self.config_manager.config.settings.window_title)
             rect = get_client_rect_screen(hwnd=hwnd, title=self.config_manager.config.settings.window_title)
 
+            # CRITICAL: Cast to int (screen_to_client may return float)
+            x = int(round(x_raw))
+            y = int(round(y_raw))
+            rgb = [int(rgb_tuple[0]), int(rgb_tuple[1]), int(rgb_tuple[2])]
+            ref_w = int(rect.width)
+            ref_h = int(rect.height)
+
+            # Validate data before save
+            if x < 0 or y < 0:
+                raise ValueError(f"Cursor outside client area: ({x}, {y})")
+            if ref_w <= 0 or ref_h <= 0:
+                raise ValueError(f"Invalid window size: {ref_w}x{ref_h}")
+            if x >= ref_w or y >= ref_h:
+                raise ValueError(f"Cursor outside client bounds: ({x}, {y}) >= ({ref_w}, {ref_h})")
+
             # Save immediately
-            self.config_manager.config.points[self.key] = PointColor(x=x, y=y, rgb=rgb, ref_w=rect.width, ref_h=rect.height)
+            point = PointColor(x=x, y=y, rgb=rgb, ref_w=ref_w, ref_h=ref_h)
+            self.config_manager.config.points[self.key] = point
             self.config_manager.save()
 
             self.label.setText(f"✅ <b>{self.key}</b><br>Saved: ({x}, {y}) RGB={rgb}")
@@ -319,11 +371,22 @@ class SingleItemCaptureOverlay(QDialog):
             """)
 
             self._captured = True
+
+            # Unhook F9 immediately after capture
+            if self._f9_hook is not None:
+                try:
+                    keyboard.unhook(self._f9_hook)
+                    self._f9_hook = None
+                except:
+                    pass
+
             # Emit signal immediately, then close after delay
             self.item_captured.emit()
             QTimer.singleShot(1000, self.accept)
 
         except Exception as e:
+            import traceback
+            traceback.print_exc()
             self.label.setText(f"❌ <b>{self.key}</b><br>Error: {e}")
             self.label.setStyleSheet("""
                 QLabel {
@@ -353,7 +416,20 @@ class SingleItemCaptureOverlay(QDialog):
 
             # Create ROI overlay
             self.overlay = CalibrationOverlay()
-            self.overlay.setGeometry(rect.left, rect.top, rect.width, rect.height)
+
+            # Get DPI scale factor for coordinate conversion
+            from PySide6.QtWidgets import QApplication
+            screen = QApplication.primaryScreen()
+            dpi_scale = screen.devicePixelRatio()
+            self._dpi_scale = dpi_scale
+
+            # Set geometry in logical coordinates (Qt expects DIP)
+            self.overlay.setGeometry(
+                int(rect.left / dpi_scale),
+                int(rect.top / dpi_scale),
+                int(rect.width / dpi_scale),
+                int(rect.height / dpi_scale)
+            )
             self.overlay.roi_captured.connect(self._on_roi_captured)
             self.overlay.show()
 
@@ -362,27 +438,69 @@ class SingleItemCaptureOverlay(QDialog):
 
     @Slot(int, int, int, int)
     def _on_roi_captured(self, x: int, y: int, w: int, h: int):
-        """Save ROI immediately after capture."""
-        # Save immediately
-        self.config_manager.config.rois[self.key] = RectROI(x=x, y=y, w=w, h=h, ref_w=self._ref_width, ref_h=self._ref_height)
-        self.config_manager.save()
+        """Save ROI immediately after capture (coordinates are in logical DIP from Qt)."""
+        try:
+            # Convert Qt logical coordinates to physical pixels
+            dpi_scale = getattr(self, '_dpi_scale', 1.0)
+            x_phys = int(round(x * dpi_scale))
+            y_phys = int(round(y * dpi_scale))
+            w_phys = int(round(w * dpi_scale))
+            h_phys = int(round(h * dpi_scale))
 
-        self.label.setText(f"✅ <b>{self.key}</b><br>Saved: ({x}, {y}, {w}, {h})")
-        self.label.setStyleSheet("""
-            QLabel {
-                background-color: rgba(74, 222, 128, 240);
-                color: #0F1419;
-                padding: 12px;
-                border: 2px solid #4ADE80;
-                border-radius: 8px;
-                font-size: 12px;
-                font-weight: bold;
-            }
-        """)
+            ref_w = int(self._ref_width)
+            ref_h = int(self._ref_height)
 
-        # Emit signal immediately, then close after delay
-        self.item_captured.emit()
-        QTimer.singleShot(1000, self.accept)
+            # Validate data before save
+            if x_phys < 0 or y_phys < 0:
+                raise ValueError(f"ROI position outside client area: ({x_phys}, {y_phys})")
+            if w_phys <= 0 or h_phys <= 0:
+                raise ValueError(f"ROI has zero/negative size: {w_phys}x{h_phys}")
+            if ref_w <= 0 or ref_h <= 0:
+                raise ValueError(f"Invalid window size: {ref_w}x{ref_h}")
+            if x_phys >= ref_w or y_phys >= ref_h:
+                raise ValueError(f"ROI position outside bounds: ({x_phys}, {y_phys}) >= ({ref_w}, {ref_h})")
+            if x_phys + w_phys > ref_w or y_phys + h_phys > ref_h:
+                self.label.setText(f"⚠️ <b>{self.key}</b><br>ROI clipped to window bounds")
+                # Clip to bounds instead of rejecting
+                w_phys = min(w_phys, ref_w - x_phys)
+                h_phys = min(h_phys, ref_h - y_phys)
+
+            # Save immediately
+            roi = RectROI(x=x_phys, y=y_phys, w=w_phys, h=h_phys, ref_w=ref_w, ref_h=ref_h)
+            self.config_manager.config.rois[self.key] = roi
+            self.config_manager.save()
+
+            self.label.setText(f"✅ <b>{self.key}</b><br>Saved: ({x_phys}, {y_phys}, {w_phys}, {h_phys})")
+            self.label.setStyleSheet("""
+                QLabel {
+                    background-color: rgba(74, 222, 128, 240);
+                    color: #0F1419;
+                    padding: 12px;
+                    border: 2px solid #4ADE80;
+                    border-radius: 8px;
+                    font-size: 12px;
+                    font-weight: bold;
+                }
+            """)
+
+            # Emit signal immediately, then close after delay
+            self.item_captured.emit()
+            QTimer.singleShot(1000, self.accept)
+
+        except Exception as e:
+            import traceback
+            traceback.print_exc()
+            self.label.setText(f"❌ <b>{self.key}</b><br>Save error: {e}")
+            self.label.setStyleSheet("""
+                QLabel {
+                    background-color: rgba(239, 68, 68, 240);
+                    color: #F1F5F9;
+                    padding: 12px;
+                    border: 2px solid #EF4444;
+                    border-radius: 8px;
+                    font-size: 12px;
+                }
+            """)
 
 
 class WizardTab(QWidget):
@@ -801,12 +919,13 @@ class WizardTab(QWidget):
         if row < 0 or row >= self.table.rowCount():
             return
 
-        # Get original color from first item (or default if None)
+        # Get original color from first item (use default transparent if None)
         first_item = self.table.item(row, 0)
         if not first_item:
             return
 
-        original_color = first_item.background()
+        # Always reset to default transparent background, not captured color (avoid capturing highlight)
+        original_color = QColor(0, 0, 0, 0)
         highlight_color = QColor(74, 222, 128, 100)  # Green with transparency
 
         # Set highlight
@@ -1016,6 +1135,12 @@ class WizardTab(QWidget):
     def _on_mass_calibrate_skip(self):
         """Skip current item in Mass Calibrate and move to next."""
         if self._mass_calibrate_current_overlay:
+            # Disconnect signals to prevent double-handling
+            try:
+                self._mass_calibrate_current_overlay.item_captured.disconnect(self._on_mass_calibrate_item_captured)
+                self._mass_calibrate_current_overlay.rejected.disconnect(self._on_mass_calibrate_item_cancelled)
+            except:
+                pass
             self._mass_calibrate_current_overlay.reject()
             self._mass_calibrate_current_overlay = None
 
@@ -1028,6 +1153,12 @@ class WizardTab(QWidget):
     def _on_mass_calibrate_stop(self):
         """Stop Mass Calibrate."""
         if self._mass_calibrate_current_overlay:
+            # Disconnect signals to prevent double-handling
+            try:
+                self._mass_calibrate_current_overlay.item_captured.disconnect(self._on_mass_calibrate_item_captured)
+                self._mass_calibrate_current_overlay.rejected.disconnect(self._on_mass_calibrate_item_cancelled)
+            except:
+                pass
             self._mass_calibrate_current_overlay.reject()
             self._mass_calibrate_current_overlay = None
 
@@ -1091,10 +1222,13 @@ class WizardTab(QWidget):
             completed_key, _, _ = self._mass_calibrate_queue.pop(0)
             self._log_to_parent(f"✅ Calibrated: {completed_key}")
 
+            # Update table status and preview immediately
+            self._on_item_saved(completed_key)
+
         self._mass_calibrate_current_overlay = None
 
-        # Auto-advance to next item after short delay
-        QTimer.singleShot(500, self._start_next_mass_calibrate)
+        # Wait for overlay to finish closing before advancing (avoid timing overlap)
+        QTimer.singleShot(1200, self._start_next_mass_calibrate)
 
     @Slot()
     def _on_mass_calibrate_item_cancelled(self):
@@ -1108,7 +1242,9 @@ class WizardTab(QWidget):
             self._log_to_parent(f"❌ Cancelled: {skipped_key}")
 
         self._mass_calibrate_current_overlay = None
-        self._start_next_mass_calibrate()
+
+        # Use QTimer to avoid nested exec() - advance after event loop returns
+        QTimer.singleShot(0, self._start_next_mass_calibrate)
 
     @Slot()
     def _on_delete_all(self):

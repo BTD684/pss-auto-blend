@@ -182,12 +182,16 @@ class CheckBoxDelegate(QStyledItemDelegate):
 class BioCaptureOverlay(QDialog):
     """Compact overlay for capturing per-account btn_bio coordinates via F9."""
 
-    bio_captured = Signal(int, int)
+    bio_captured = Signal(int, int, int, int)  # (x, y, ref_w, ref_h)
+    f9_triggered = Signal()  # Signal to marshal F9 from keyboard thread to Qt main thread
 
     def __init__(self, account_name: str, config_manager: ConfigManager, parent: QWidget | None = None):
         super().__init__(parent)
         self.config_manager = config_manager
         self.account_name = account_name
+        self._captured = False  # Track if item was successfully captured
+        self._f9_hook = None  # Store F9 hook reference
+        self._is_closing = False  # Guard against emissions after close
 
         self.setWindowTitle(f"Capture btn_bio: {account_name}")
         self.setWindowFlags(Qt.Window | Qt.WindowStaysOnTopHint | Qt.FramelessWindowHint)
@@ -230,8 +234,10 @@ class BioCaptureOverlay(QDialog):
         self.btn_cancel.clicked.connect(self.reject)
         layout.addWidget(self.btn_cancel)
 
-        # Register F9 hotkey
-        self._f9_hook = keyboard.on_press_key("f9", self._on_f9_pressed)
+        # Connect signal to main-thread handler
+        self.f9_triggered.connect(self._handle_f9_on_main_thread)
+        # Register keyboard hook (runs on background thread)
+        self._f9_hook = keyboard.on_press_key("f9", self._on_f9_pressed_hook)
 
         # Position in top-right corner
         self.resize(300, 120)
@@ -240,16 +246,28 @@ class BioCaptureOverlay(QDialog):
         self.move(screen.width() - self.width() - 20, 20)
 
     def closeEvent(self, event):
-        # Only unhook our specific F9 handler
-        if hasattr(self, '_f9_hook') and self._f9_hook is not None:
+        """Unhook F9 handler before closing."""
+        self._is_closing = True
+        if self._f9_hook is not None:
             try:
-                keyboard.unhook_key("f9")
+                keyboard.unhook(self._f9_hook)
+                self._f9_hook = None
             except:
                 pass
         event.accept()
 
-    def _on_f9_pressed(self, _):
-        """Capture btn_bio coordinates on F9."""
+    def _on_f9_pressed_hook(self, _):
+        """Called from keyboard hook thread - marshal to Qt main thread."""
+        if not self._is_closing and not self._captured:
+            # Only emit signal, no Qt calls on this thread
+            self.f9_triggered.emit()
+
+    @Slot()
+    def _handle_f9_on_main_thread(self):
+        """Handle F9 capture on Qt main thread (safe for Qt calls)."""
+        if self._is_closing or self._captured:
+            return
+
         try:
             hwnd = find_window(self.config_manager.config.settings.window_title)
             if not hwnd:
@@ -266,12 +284,27 @@ class BioCaptureOverlay(QDialog):
                 """)
                 return
 
-            from PySide6.QtGui import QCursor
-            cursor_pos = QCursor.pos()
+            # Use win32gui.GetCursorPos() for physical pixel coordinates (DPI-aware)
+            import win32gui
+            screen_x, screen_y = win32gui.GetCursorPos()
 
             from core.win_input import screen_to_client, get_client_rect_screen
-            x, y = screen_to_client(hwnd, cursor_pos.x(), cursor_pos.y())
+            x_raw, y_raw = screen_to_client(hwnd, screen_x, screen_y)
             rect = get_client_rect_screen(hwnd=hwnd, title=self.config_manager.config.settings.window_title)
+
+            # CRITICAL: Cast to int (screen_to_client may return float)
+            x = int(round(x_raw))
+            y = int(round(y_raw))
+            ref_w = int(rect.width)
+            ref_h = int(rect.height)
+
+            # Validate data before emit
+            if x < 0 or y < 0:
+                raise ValueError(f"Cursor outside client area: ({x}, {y})")
+            if ref_w <= 0 or ref_h <= 0:
+                raise ValueError(f"Invalid window size: {ref_w}x{ref_h}")
+            if x >= ref_w or y >= ref_h:
+                raise ValueError(f"Cursor outside client bounds: ({x}, {y}) >= ({ref_w}, {ref_h})")
 
             self.label.setText(f"✅ <b>{self.account_name}</b><br>Saved btn_bio: ({x}, {y})")
             self.label.setStyleSheet("""
@@ -286,14 +319,23 @@ class BioCaptureOverlay(QDialog):
                 }
             """)
 
-            # Emit captured coordinates with reference dimensions
-            self.bio_captured.emit(x, y)
-            self._ref_w = rect.width
-            self._ref_h = rect.height
+            self._captured = True
 
+            # Unhook F9 immediately after capture
+            if self._f9_hook is not None:
+                try:
+                    keyboard.unhook(self._f9_hook)
+                    self._f9_hook = None
+                except:
+                    pass
+
+            # Emit signal with all data immediately, then close after delay
+            self.bio_captured.emit(x, y, ref_w, ref_h)
             QTimer.singleShot(1000, self.accept)
 
         except Exception as e:
+            import traceback
+            traceback.print_exc()
             self.label.setText(f"❌ <b>{self.account_name}</b><br>Error: {e}")
             self.label.setStyleSheet("""
                 QLabel {
@@ -305,10 +347,6 @@ class BioCaptureOverlay(QDialog):
                     font-size: 12px;
                 }
             """)
-
-    def get_ref_dimensions(self) -> tuple[int, int]:
-        """Return reference dimensions after capture."""
-        return getattr(self, '_ref_w', 0), getattr(self, '_ref_h', 0)
 
 
 class AccountDialog(QDialog):
@@ -850,8 +888,7 @@ class AccountsTab(QWidget):
 
         overlay = BioCaptureOverlay(account.name, self.config_manager, self)
 
-        def on_bio_captured(x: int, y: int):
-            ref_w, ref_h = overlay.get_ref_dimensions()
+        def on_bio_captured(x: int, y: int, ref_w: int, ref_h: int):
             account.btn_bio_x = x
             account.btn_bio_y = y
             account.btn_bio_ref_w = ref_w

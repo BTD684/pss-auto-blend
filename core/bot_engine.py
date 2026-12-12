@@ -56,9 +56,31 @@ class BotEngine(QThread):
         self._draws_done = 0
         self._blends_done = 0
         self._insufficient_retry_count = 0
+        self._blend_first_recovery_mode = False  # Track "blend_first" recovery state
 
-        keyboard.add_hotkey("f8", self._on_f8_stop, suppress=True)
-        keyboard.add_hotkey("f7", self._on_f7_pause_resume, suppress=True)
+        # Store hook references for cleanup
+        self._f8_hook = None
+        self._f7_hook = None
+
+    def _register_hotkeys(self):
+        """Register F7/F8 hotkeys and store references."""
+        self._f8_hook = keyboard.add_hotkey("f8", self._on_f8_stop, suppress=True)
+        self._f7_hook = keyboard.add_hotkey("f7", self._on_f7_pause_resume, suppress=True)
+
+    def _unregister_hotkeys(self):
+        """Unhook F7/F8 hotkeys."""
+        if self._f8_hook is not None:
+            try:
+                keyboard.remove_hotkey(self._f8_hook)
+                self._f8_hook = None
+            except:
+                pass
+        if self._f7_hook is not None:
+            try:
+                keyboard.remove_hotkey(self._f7_hook)
+                self._f7_hook = None
+            except:
+                pass
 
     def _on_f8_stop(self):
         self.log_signal.emit("🛑 F8 pressed - stopping bot")
@@ -81,6 +103,39 @@ class BotEngine(QThread):
             action = self.override_action
             self.override_action = None
             return action
+
+    def _scale_point(self, x: int, y: int, ref_w: int, ref_h: int) -> tuple[int, int]:
+        """Scale client-relative point from reference resolution to current resolution."""
+        from core.win_input import get_client_rect_screen
+        try:
+            rect = get_client_rect_screen(hwnd=self._hwnd, title=self.config.settings.window_title)
+            scale_x = rect.width / ref_w if ref_w > 0 else 1.0
+            scale_y = rect.height / ref_h if ref_h > 0 else 1.0
+            return int(x * scale_x), int(y * scale_y)
+        except Exception:
+            return x, y
+
+    def _scale_roi(self, roi: RectROI) -> RectROI:
+        """Scale ROI from reference resolution to current resolution."""
+        from core.win_input import get_client_rect_screen
+        try:
+            rect = get_client_rect_screen(hwnd=self._hwnd, title=self.config.settings.window_title)
+            scale_x = rect.width / roi.ref_w if roi.ref_w > 0 else 1.0
+            scale_y = rect.height / roi.ref_h if roi.ref_h > 0 else 1.0
+
+            if abs(scale_x - 1.0) > 0.05 or abs(scale_y - 1.0) > 0.05:
+                self.log_signal.emit(f"🔧 Scaling ROI: ({roi.ref_w}x{roi.ref_h}) -> ({rect.width}x{rect.height})")
+
+            return RectROI(
+                x=int(roi.x * scale_x),
+                y=int(roi.y * scale_y),
+                w=int(roi.w * scale_x),
+                h=int(roi.h * scale_y),
+                ref_w=rect.width,
+                ref_h=rect.height
+            )
+        except Exception:
+            return roi
 
     def _wait_pause(self):
         while self.pause_event.is_set() and not self.stop_event.is_set():
@@ -201,8 +256,10 @@ class BotEngine(QThread):
         if not roi:
             return ""
         try:
+            # Scale ROI to current resolution
+            scaled_roi = self._scale_roi(roi)
             img = capture_client(hwnd=self._hwnd, title=self.config.settings.window_title)
-            return read_roi_text(roi, image_bgr=img)
+            return read_roi_text(scaled_roi, image_bgr=img)
         except Exception as e:
             self.log_signal.emit(f"⚠️ ROI {roi_key} read error: {e}")
             return ""
@@ -213,13 +270,18 @@ class BotEngine(QThread):
             return False
         tol = tolerance if tolerance is not None else self.config.settings.color_tolerance
         try:
+            # Scale point to current resolution
+            scaled_x, scaled_y = self._scale_point(pt.x, pt.y, pt.ref_w, pt.ref_h)
             img = capture_client(hwnd=self._hwnd, title=self.config.settings.window_title)
-            return is_color_match(pt.x, pt.y, pt.rgb, tolerance=tol, image_bgr=img)
+            return is_color_match(scaled_x, scaled_y, pt.rgb, tolerance=tol, image_bgr=img)
         except Exception:
             return False
 
     def run(self):
         try:
+            # Register hotkeys at start of run
+            self._register_hotkeys()
+
             self._hwnd = find_window(self.config.settings.window_title)
             if not self._hwnd:
                 self.log_signal.emit(f"❌ Window {self.config.settings.window_title!r} not found")
@@ -260,6 +322,7 @@ class BotEngine(QThread):
                 self._draws_done = 0
                 self._blends_done = 0
                 self._insufficient_retry_count = 0
+                self._blend_first_recovery_mode = False
 
                 self.log_signal.emit(f"\n{'='*50}\n🎮 Account {self._current_account_idx+1}/{len(accounts_to_run)}: {acc.name}\n{'='*50}")
 
@@ -301,6 +364,10 @@ class BotEngine(QThread):
         except Exception as e:
             self.log_signal.emit(f"❌ Fatal error: {e}")
             self.finished_signal.emit(f"Error: {e}")
+
+        finally:
+            # Always unhook hotkeys on exit
+            self._unregister_hotkeys()
 
     def _state_login(self, acc: AccountConfig) -> BotState:
         self.log_signal.emit(f"🔐 LOGIN: {acc.name}")
@@ -460,7 +527,9 @@ class BotEngine(QThread):
         elif mode == "blend_first":
             # Run bio blend until DNA < 100, then return to shop
             self.log_signal.emit("🔄 Blend first: running bio blend to reduce DNA")
-            # Transition to blend, but mark that we're in recovery mode
+            # Set recovery mode flag BEFORE transitioning so BIO_BLEND knows to check DNA
+            self._blend_first_recovery_mode = True
+            self._insufficient_retry_count += 1
             return BotState.BIO_BLEND
 
         else:  # manual_refill
@@ -547,7 +616,7 @@ class BotEngine(QThread):
                     return BotState.BIO_BLEND
 
         # Check DNA amount for "blend_first" mode recovery
-        if self.config.settings.insufficient_gas_mode == "blend_first" and self._insufficient_retry_count > 0:
+        if self._blend_first_recovery_mode:
             dna_text = self._read_roi("roi_dna_amount")
             if dna_text:
                 normalized = normalize_ocr_text(dna_text)
@@ -556,6 +625,7 @@ class BotEngine(QThread):
                     self.log_signal.emit(f"📊 DNA amount: {dna_amount}")
                     if dna_amount < 100:
                         self.log_signal.emit("✅ DNA < 100, returning to Shop")
+                        self._blend_first_recovery_mode = False
                         self._insufficient_retry_count = 0
                         return BotState.SHOP_GAS_DRAW
 

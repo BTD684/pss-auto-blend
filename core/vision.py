@@ -157,13 +157,19 @@ def find_template_matches(
     title: str = "Pixel Starships",
     image_bgr: Optional[np.ndarray] = None,
     search_roi: Optional[tuple[int, int, int, int]] = None,
+    multi_scale: bool = True,
+    scale_range: tuple[float, float] = (0.8, 1.25),
+    scale_steps: int = 9,
 ) -> list[tuple[int, int, float]]:
-    """Match template via TM_CCOEFF_NORMED + distance-based NMS.
+    """Match template via TM_CCOEFF_NORMED + distance-based NMS with optional multi-scale search.
 
     Returns list of client-relative center (x, y, score), sorted by descending score.
 
     Args:
         search_roi: Optional (x, y, w, h) to restrict search area and speed up matching.
+        multi_scale: Enable multi-scale template matching (auto-scales template for DPI/resolution variations).
+        scale_range: (min_scale, max_scale) for multi-scale search.
+        scale_steps: Number of scale steps to try between min and max.
     """
     tmpl = _load_template_bgr(template_path)
     th, tw = tmpl.shape[:2]
@@ -179,32 +185,74 @@ def find_template_matches(
         y = max(0, min(y, ih - 1))
         w = min(w, iw - x)
         h = min(h, ih - y)
-        if w > tw and h > th:
-            img = img[y:y+h, x:x+w]
-            roi_offset_x, roi_offset_y = x, y
+
+        # If search_roi is smaller than template, log warning and return empty
+        if w < tw or h < th:
+            import sys
+            print(f"⚠️ search_roi ({w}x{h}) smaller than template ({tw}x{th}), skipping", file=sys.stderr)
+            return []
+
+        img = img[y:y+h, x:x+w]
+        roi_offset_x, roi_offset_y = x, y
 
     ih, iw = img.shape[:2]
     if ih < th or iw < tw:
         return []
 
-    res = cv2.matchTemplate(img, tmpl, cv2.TM_CCOEFF_NORMED)
-    ys, xs = np.where(res >= float(threshold))
-    if len(xs) == 0:
+    all_matches: list[tuple[int, int, float]] = []
+
+    if multi_scale:
+        # Multi-scale search: try template at different scales
+        min_scale, max_scale = scale_range
+        scales = np.linspace(min_scale, max_scale, scale_steps)
+
+        for scale in scales:
+            scaled_tmpl = cv2.resize(tmpl, None, fx=scale, fy=scale, interpolation=cv2.INTER_LINEAR)
+            sth, stw = scaled_tmpl.shape[:2]
+
+            if sth > ih or stw > iw:
+                continue
+
+            res = cv2.matchTemplate(img, scaled_tmpl, cv2.TM_CCOEFF_NORMED)
+            ys, xs = np.where(res >= float(threshold))
+
+            if len(xs) > 0:
+                scores = res[ys, xs]
+                half_w = stw // 2
+                half_h = sth // 2
+
+                for idx in range(len(xs)):
+                    cx = int(xs[idx]) + half_w + roi_offset_x
+                    cy = int(ys[idx]) + half_h + roi_offset_y
+                    score = float(scores[idx])
+                    all_matches.append((cx, cy, score))
+    else:
+        # Single-scale search (original behavior)
+        res = cv2.matchTemplate(img, tmpl, cv2.TM_CCOEFF_NORMED)
+        ys, xs = np.where(res >= float(threshold))
+
+        if len(xs) > 0:
+            scores = res[ys, xs]
+            half_w = tw // 2
+            half_h = th // 2
+
+            for idx in range(len(xs)):
+                cx = int(xs[idx]) + half_w + roi_offset_x
+                cy = int(ys[idx]) + half_h + roi_offset_y
+                score = float(scores[idx])
+                all_matches.append((cx, cy, score))
+
+    if not all_matches:
         return []
 
-    scores = res[ys, xs]
-    order = np.argsort(scores)[::-1]
+    # Sort by score descending
+    all_matches.sort(key=lambda m: m[2], reverse=True)
 
+    # Apply NMS
     kept: list[tuple[int, int, float]] = []
     min_dist_sq = max(0, int(nms_dist)) ** 2
-    half_w = tw // 2
-    half_h = th // 2
 
-    for idx in order:
-        cx = int(xs[idx]) + half_w + roi_offset_x
-        cy = int(ys[idx]) + half_h + roi_offset_y
-        score = float(scores[idx])
-
+    for cx, cy, score in all_matches:
         too_close = False
         for kx, ky, _ in kept:
             dx = cx - kx
@@ -349,6 +397,7 @@ def tap_on_template(
     stop_event: Optional[object] = None,
     button: str = "left",
     image_bgr: Optional[np.ndarray] = None,
+    search_roi: Optional[tuple[int, int, int, int]] = None,
 ) -> tuple[bool, Optional[tuple[int, int]]]:
     """Find template, compute center, and click on it.
 
@@ -362,6 +411,7 @@ def tap_on_template(
         hwnd=hwnd,
         title=title,
         image_bgr=image_bgr,
+        search_roi=search_roi,
     )
 
     if not matches:
@@ -385,6 +435,87 @@ def tap_on_template(
     )
 
     return success, (cx, cy) if success else None
+
+
+def ocr_find_text(
+    text_query: str,
+    hwnd: Optional[int] = None,
+    title: str = "Pixel Starships",
+    image_bgr: Optional[np.ndarray] = None,
+    search_roi: Optional[tuple[int, int, int, int]] = None,
+    case_sensitive: bool = False,
+) -> list[tuple[int, int, int, int]]:
+    """Find text in image using RapidOCR and return bounding boxes.
+
+    Returns list of (cx, cy, w, h) for each match, where (cx, cy) is the center.
+
+    Args:
+        text_query: Text to search for (substring match).
+        search_roi: Optional (x, y, w, h) to restrict search area.
+        case_sensitive: Whether to match case-sensitively.
+    """
+    img = image_bgr if image_bgr is not None else capture_client(hwnd=hwnd, title=title)
+
+    # Apply search ROI if provided
+    roi_offset_x, roi_offset_y = 0, 0
+    if search_roi:
+        x, y, w, h = search_roi
+        ih, iw = img.shape[:2]
+        x = max(0, min(x, iw - 1))
+        y = max(0, min(y, ih - 1))
+        w = min(w, iw - x)
+        h = min(h, ih - y)
+        if w > 0 and h > 0:
+            img = img[y:y+h, x:x+w]
+            roi_offset_x, roi_offset_y = x, y
+
+    # Preprocess for OCR
+    processed = _preprocess_pixel_art_for_ocr(img)
+    engine = _get_ocr_engine()
+    result = engine(processed)
+
+    if not result:
+        return []
+
+    # RapidOCR returns (boxes, txts, scores) or similar structure
+    # boxes: list of [4 corner points], txts: list of text strings
+    boxes = getattr(result, 'boxes', None)
+    txts = getattr(result, 'txts', None)
+
+    if not boxes or not txts:
+        return []
+
+    matches: list[tuple[int, int, int, int]] = []
+    search_text = text_query if case_sensitive else text_query.lower()
+
+    for box, txt in zip(boxes, txts):
+        if not txt:
+            continue
+
+        txt_str = str(txt).strip()
+        compare_txt = txt_str if case_sensitive else txt_str.lower()
+
+        if search_text in compare_txt:
+            # box is [[x1,y1], [x2,y2], [x3,y3], [x4,y4]]
+            pts = np.array(box, dtype=np.float32)
+            x_min, y_min = pts.min(axis=0)
+            x_max, y_max = pts.max(axis=0)
+
+            # Adjust for preprocessing (4x upscale + 16px padding)
+            # Reverse: subtract padding, divide by 4
+            x_min_orig = (x_min - 16) / 4.0
+            y_min_orig = (y_min - 16) / 4.0
+            x_max_orig = (x_max - 16) / 4.0
+            y_max_orig = (y_max - 16) / 4.0
+
+            w_box = int(x_max_orig - x_min_orig)
+            h_box = int(y_max_orig - y_min_orig)
+            cx = int((x_min_orig + x_max_orig) / 2) + roi_offset_x
+            cy = int((y_min_orig + y_max_orig) / 2) + roi_offset_y
+
+            matches.append((cx, cy, w_box, h_box))
+
+    return matches
 
 
 if __name__ == "__main__":
