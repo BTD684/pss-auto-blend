@@ -22,8 +22,29 @@ wheels/
 
 # Config & Logs
 config.json
+config.*.json
 *.log
 crash_log.txt
+*.log.*
+
+# Credentials & Secrets
+*credential*
+*password*
+*secret*
+*token*
+*.key
+*.pem
+*.pfx
+*.p12
+.env
+.env.*
+!.env.example
+
+# User Data
+accounts.json
+accounts.*.json
+user_data/
+profiles/
 
 # IDE
 .vscode/
@@ -35,3 +56,22 @@ crash_log.txt
 # OS
 .DS_Store
 Thumbs.db
+desktop.ini
+
+# Virtual Environments
+venv/
+env/
+ENV/
+.venv/
+
+# Testing & Coverage
+.pytest_cache/
+.coverage
+htmlcov/
+.tox/
+
+# Temp & Cache
+*.tmp
+*.temp
+*.cache
+.cache/
